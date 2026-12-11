@@ -58,8 +58,10 @@ import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
@@ -76,12 +78,13 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.apache.commons.io.FileUtils.byteCountToDisplaySize;
@@ -90,6 +93,8 @@ import static org.apache.jena.rdf.model.ResourceFactory.createProperty;
 import static org.apache.jena.riot.RDFLanguages.contentTypeToLang;
 import static org.fcrepo.importexport.common.FcrepoConstants.CONTAINER;
 import static org.fcrepo.importexport.common.FcrepoConstants.CONTAINS;
+import static org.fcrepo.importexport.common.FcrepoConstants.HAS_MESSAGE_DIGEST;
+import static org.fcrepo.importexport.common.FcrepoConstants.HAS_SIZE;
 import static org.fcrepo.importexport.common.FcrepoConstants.HEADERS_EXTENSION;
 import static org.fcrepo.importexport.common.FcrepoConstants.INBOUND_REFERENCES;
 import static org.fcrepo.importexport.common.FcrepoConstants.MEMENTO;
@@ -123,6 +128,12 @@ public class Exporter implements TransferProcess {
     // Log progress every time this many resources have been exported
     private static final int REPORTING_INTERVAL = 10_000;
 
+    // Files are written under this extension and renamed when complete
+    static final String PARTIAL_EXTENSION = ".part";
+
+    private static final String SHA1_URN_PREFIX = "urn:sha1:";
+    private static final Pattern SHA1_HEX = Pattern.compile("[0-9a-f]{40}");
+
     private final Config config;
     protected FcrepoClient.FcrepoClientBuilder clientBuilder;
     private final URI binaryURI;
@@ -142,6 +153,9 @@ public class Exporter implements TransferProcess {
     private final SimpleDateFormat dateFormat;
     private final AtomicLong successCount = new AtomicLong(); // set to zero at start
     private final AtomicLong successBytes = new AtomicLong();
+    private final AtomicLong linkedCount = new AtomicLong();
+    private final AtomicLong linkedBytes = new AtomicLong();
+    private final AtomicLong downloadedCount = new AtomicLong();
     private Instant startTime;
     protected URI repositoryRoot = null;
 
@@ -164,6 +178,17 @@ public class Exporter implements TransferProcess {
         this.dateFormat = new SimpleDateFormat("yyyy-MM-dd");
         this.repositoryRoot = config.getRepositoryRoot();
         this.taskManager = new TaskManager(config.getThreadCount());
+
+        final File binaryLinkDir = config.getBinaryLinkDir();
+        if (binaryLinkDir != null) {
+            if (config.getBagProfile() != null) {
+                throw new IllegalArgumentException("binaryLinkDir cannot be used with a bag profile: "
+                        + "a bag must contain the binaries' content");
+            }
+            if (!binaryLinkDir.isDirectory()) {
+                throw new IllegalArgumentException("binaryLinkDir is not a directory: " + binaryLinkDir);
+            }
+        }
 
         if (config.getBagProfile() != null) {
             configureBagItParameters();
@@ -364,6 +389,13 @@ public class Exporter implements TransferProcess {
             }
         }
         exportLogger.info("Finished export... {} bytes/{} resources exported", successBytes.get(), successCount.get());
+        if (config.getBinaryLinkDir() != null) {
+            final String summary = String.format("Linked %d binaries (%d bytes) to the binary store %s; "
+                    + "downloaded %d", linkedCount.get(), linkedBytes.get(), config.getBinaryLinkDir(),
+                    downloadedCount.get());
+            logger.info(summary);
+            exportLogger.info(summary);
+        }
     }
 
     private Map<String, String> bagTechMetadata() {
@@ -408,7 +440,7 @@ public class Exporter implements TransferProcess {
                 final boolean external = response.getHeaderValue("Content-Location") != null;
                 final boolean redirect = response.getStatusCode() >= 300 && response.getStatusCode() < 400;
                 final List<URI> describedby = response.getLinkHeaders("describedby");
-                exportBinary(uri, describedby, external, redirect);
+                exportBinary(uri, describedby, external, redirect, response);
             } else if (linkHeaders.contains(containerURI) || linkHeaders.contains(rdfSourceURI)) {
                 logger.debug("Found container at " + uri);
                 exportRdf(uri, null);
@@ -428,9 +460,30 @@ public class Exporter implements TransferProcess {
     }
 
     private void exportBinary(final URI uri, final List<URI> describedby, final boolean external,
-                              final boolean redirect) throws FcrepoOperationFailedException, IOException {
+                              final boolean redirect, final FcrepoResponse headResponse)
+            throws FcrepoOperationFailedException, IOException {
         if (!config.isIncludeBinaries()) {
             logger.debug("Skipping: {} -> binaries are not included in this export configuration", uri);
+            return;
+        }
+
+        if (!external && config.getBinaryLinkDir() != null) {
+            if (linkBinary(uri, describedby, headResponse)) {
+                exportVersions(uri);
+                return;
+            }
+            downloadedCount.incrementAndGet();
+        }
+
+        if (!external && isDownloaded(uri, headResponse)) {
+            // An earlier run downloaded the content, but may have stopped before exporting its descriptions
+            logger.info("Already exported binary {}", uri);
+            if (describedby != null) {
+                for (final URI description : describedby) {
+                    exportRdf(description, uri);
+                }
+            }
+            exportVersions(uri);
             return;
         }
 
@@ -466,6 +519,99 @@ public class Exporter implements TransferProcess {
         exportVersions(uri);
     }
 
+    /**
+     * @param uri a binary
+     * @param headResponse the response to the HEAD request for the binary
+     * @return true if the binary's content is already in the export, with the length the repository reports. A
+     *         file is only ever in the export with its whole content, since it is written under another name.
+     */
+    private boolean isDownloaded(final URI uri, final FcrepoResponse headResponse) {
+        if (bag != null) {
+            // A bag's manifests are built from the content as it is written
+            return false;
+        }
+        final Path file = fileForBinary(uri, null, null, config.getBaseDirectory()).toPath();
+        final String length = headResponse.getHeaderValue("Content-Length");
+        try {
+            return length != null && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                    && Files.size(file) == Long.parseLong(length.trim());
+        } catch (final IOException | NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Export a binary as a symbolic link to its content in the binary store, when the store holds it. The
+     * description is exported first, since it gives the content's SHA-1, which locates the file in the store, and
+     * its size, which the file must have.
+     *
+     * @param uri the binary
+     * @param describedby its descriptions
+     * @param headResponse the response to the HEAD request for the binary, whose headers are exported
+     * @return true if the binary was linked; false if it has to be downloaded
+     */
+    private boolean linkBinary(final URI uri, final List<URI> describedby, final FcrepoResponse headResponse)
+            throws FcrepoOperationFailedException, IOException {
+        if (describedby == null || describedby.isEmpty()) {
+            return false;
+        }
+        String sha1 = null;
+        Long size = null;
+        for (final URI description : describedby) {
+            exportRdf(description, uri);
+        }
+        for (final URI description : describedby) {
+            final File file = fileForURI(description, null, null, config.getBaseDirectory(),
+                    config.getRdfExtension());
+            if (!file.isFile()) {
+                continue;
+            }
+            final Model model = createDefaultModel();
+            try (InputStream in = Files.newInputStream(file.toPath())) {
+                model.read(in, null, config.getRdfLanguage());
+            }
+            final Resource binary = model.getResource(uri.toString());
+            final Statement digest = binary.getProperty(HAS_MESSAGE_DIGEST);
+            final Statement length = binary.getProperty(HAS_SIZE);
+            if (digest != null && digest.getObject().isURIResource()
+                    && digest.getObject().asResource().getURI().startsWith(SHA1_URN_PREFIX)) {
+                sha1 = digest.getObject().asResource().getURI().substring(SHA1_URN_PREFIX.length());
+            }
+            if (length != null && length.getObject().isLiteral()) {
+                size = length.getLong();
+            }
+            if (sha1 != null && size != null) {
+                break;
+            }
+        }
+        if (sha1 == null || size == null || !SHA1_HEX.matcher(sha1).matches()) {
+            logger.debug("No SHA-1 and size in the description of {}; downloading it", uri);
+            return false;
+        }
+
+        final Path content = config.getBinaryLinkDir().toPath().toAbsolutePath()
+                .resolve(sha1.substring(0, 2)).resolve(sha1.substring(2, 4)).resolve(sha1.substring(4, 6))
+                .resolve(sha1);
+        if (!Files.isRegularFile(content) || Files.size(content) != size) {
+            logger.debug("{} is not in the binary store with size {}; downloading it", uri, size);
+            return false;
+        }
+
+        final File file = fileForBinary(uri, null, null, config.getBaseDirectory());
+        if (!file.getParentFile().exists()) {
+            file.getParentFile().mkdirs();
+        }
+        Files.deleteIfExists(file.toPath());
+        Files.createSymbolicLink(file.toPath(), content);
+        writeHeadersFile(headResponse, getHeadersFile(file));
+        linkedCount.incrementAndGet();
+        linkedBytes.addAndGet(size);
+        logger.info("Linked binary {} to {}", uri, content);
+        exportLogger.info("export {} to {} (link to {})", uri, file.getAbsolutePath(), content);
+        incrementSuccessCount();
+        return true;
+    }
+
     private void writeNonRedirectedHeaders(final URI uri, final File file)
         throws FcrepoOperationFailedException, IOException {
         final HeadBuilder headBuilder = client().head(uri).disableRedirects();
@@ -477,9 +623,18 @@ public class Exporter implements TransferProcess {
 
     private void exportRdf(final URI uri, final URI binaryURI) throws FcrepoOperationFailedException, IOException {
         final File file = fileForURI(uri, null, null, config.getBaseDirectory(), config.getRdfExtension());
-        if (file.exists()) {
-            logger.info("Already exported {}", uri);
-            return;
+        if (file.exists() && !config.retrieveInbound()) {
+            // An earlier run exported this resource, but may have stopped before reaching everything below it:
+            // continue from the exported RDF, so that a repeated export completes an interrupted one. With
+            // inbound references the exported RDF no longer names them, so the resource is retrieved again.
+            final Model exported = readExported(file);
+            if (exported != null) {
+                logger.info("Already exported {}; continuing with its members", uri);
+                exportMembers(exported, null);
+                exportVersions(uri);
+                return;
+            }
+            logger.warn("Exporting {} again: {} cannot be read", uri, file);
         }
 
         final GetBuilder getBuilder = client().get(uri).accept(config.getRdfLanguage());
@@ -546,6 +701,21 @@ public class Exporter implements TransferProcess {
 
         exportMembers(model, inboundMembers);
         exportVersions(uri);
+    }
+
+    /**
+     * @param file the exported RDF of a resource
+     * @return the RDF, or null if the file cannot be parsed
+     */
+    private Model readExported(final File file) {
+        final Model model = createDefaultModel();
+        try (InputStream in = Files.newInputStream(file.toPath())) {
+            model.read(in, null, config.getRdfLanguage());
+            return model;
+        } catch (final IOException | RuntimeException e) {
+            logger.debug("Cannot read {}: {}", file, e.toString());
+            return null;
+        }
     }
 
     private File getHeadersFile(final File file) {
@@ -738,8 +908,11 @@ public class Exporter implements TransferProcess {
 
         final InputStream wrappedStream = wrap(wrap(wrap(wrap(in, md5), sha1), sha256), sha512);
 
-        try (final OutputStream out = new BufferedOutputStream(new FileOutputStream(file))) {
-            final int bytes = IOUtils.copy(wrappedStream, out);
+        // Write to a temporary file and rename it, so that a file only ever exists with its whole content: an
+        // export interrupted while writing must not leave a partial file that looks exported
+        final Path partial = file.toPath().resolveSibling(file.getName() + PARTIAL_EXTENSION);
+        try (final OutputStream out = new BufferedOutputStream(new FileOutputStream(partial.toFile()))) {
+            final long bytes = IOUtils.copyLarge(wrappedStream, out);
             successBytes.addAndGet(bytes);
             if (md5FileMap != null) {
                 md5FileMap.put(file, Hex.encodeHexString(md5.digest()));
@@ -753,7 +926,11 @@ public class Exporter implements TransferProcess {
             if (sha512FileMap != null) {
                 sha512FileMap.put(file, Hex.encodeHexString(sha512.digest()));
             }
+        } catch (final IOException | RuntimeException e) {
+            Files.deleteIfExists(partial);
+            throw e;
         }
+        Files.move(partial, file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
     private void incrementSuccessCount() {
@@ -794,7 +971,7 @@ public class Exporter implements TransferProcess {
 
             this.executorService = new ThreadPoolExecutor(threads, threads,
                     0L, TimeUnit.MILLISECONDS,
-                    new LinkedBlockingQueue<>()) {
+                    new NewestFirstQueue()) {
                 @Override
                 protected <T> RunnableFuture<T> newTaskFor(final Callable<T> callable) {
                     return new FutureTaskWithCallable<>(callable);
@@ -837,6 +1014,13 @@ public class Exporter implements TransferProcess {
                             exportLogger.error(String.format("Error exporting content from uri: %1$s, Message: %2$s",
                                     uri, e), e);
                         }
+                    } catch (Error e) {
+                        // Left to the task's Future nothing would read it, and this resource and everything below
+                        // it would be missing from the export without a trace
+                        remainingLogger.error("{}", uri);
+                        logger.error("Error exporting {}: {}", uri, e.toString());
+                        exportLogger.error(String.format("Error exporting content from uri: %1$s, Message: %2$s",
+                                uri, e), e);
                     } finally {
                         count.decrementAndGet();
                         synchronized (lock) {
@@ -904,6 +1088,20 @@ public class Exporter implements TransferProcess {
                     logger.warn("Failed to extract unprocessed resource URI", e);
                 }
             });
+        }
+    }
+
+    /**
+     * Gives a worker the task queued last, so that a resource's children are exported before its siblings. The
+     * queue then holds the branch being walked, rather than a whole level of the repository in memory.
+     */
+    private static class NewestFirstQueue extends LinkedBlockingDeque<Runnable> {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public boolean offer(final Runnable task) {
+            return offerFirst(task);
         }
     }
 
