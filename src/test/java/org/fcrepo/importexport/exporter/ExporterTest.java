@@ -29,6 +29,7 @@ import static org.fcrepo.importexport.common.FcrepoConstants.NON_RDF_SOURCE;
 import static org.fcrepo.importexport.common.FcrepoConstants.RDF_SOURCE;
 import static org.fcrepo.importexport.common.FcrepoConstants.REPOSITORY_NAMESPACE;
 import static org.fcrepo.importexport.common.FcrepoConstants.REPOSITORY_ROOT;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.eq;
@@ -36,12 +37,16 @@ import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -64,6 +69,7 @@ import org.fcrepo.importexport.test.util.ResponseMocker;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 /**
  * @author escowles
@@ -473,6 +479,93 @@ public class ExporterTest {
         assertTrue(exporter.wroteFile(new File(basedir + "/rest/1.jsonld")));
     }
 
+    private static final String BINARY_CONTENT = "binary";
+    private static final String BINARY_SHA1 = "7e57cfe843145135aee1f4d0d63ceb7842093712";
+
+    /** A binary store holding the given content at its SHA-1 path; returns the content file. */
+    private Path storeContent(final String storeDir, final String sha1, final String content) throws IOException {
+        final Path file = Paths.get(storeDir, sha1.substring(0, 2), sha1.substring(2, 4), sha1.substring(4, 6), sha1);
+        Files.createDirectories(file.getParent());
+        Files.write(file, content.getBytes(UTF_8));
+        return file;
+    }
+
+    private void mockDescription(final String sha1, final long size) throws FcrepoOperationFailedException {
+        mockResponse(resource4, descriptionLinks, new ArrayList<>(), "{\"@id\":\"" + resource3.toString()
+                + "\",\"http://www.loc.gov/premis/rdf/v1#hasMessageDigest\":{\"@id\":\"urn:sha1:" + sha1
+                + "\"},\"http://www.loc.gov/premis/rdf/v1#hasSize\":" + size + "}");
+    }
+
+    private Config linkConfig(final String basedir, final String storeDir) {
+        final Config args = new Config();
+        args.setMode("export");
+        args.setBaseDirectory(basedir);
+        args.setIncludeBinaries(true);
+        args.setPredicates(predicates);
+        args.setRdfLanguage("application/ld+json");
+        args.setResource(resource3);
+        args.setBinaryLinkDir(storeDir);
+        return args;
+    }
+
+    @Test
+    public void testExportBinaryLinkedToStore() throws Exception {
+        final String basedir = exportDirectory + "/link1";
+        final String storeDir = exportDirectory + "/store1";
+        final Path content = storeContent(storeDir, BINARY_SHA1, BINARY_CONTENT);
+        mockDescription(BINARY_SHA1, BINARY_CONTENT.length());
+
+        final ExporterWrapper exporter = new ExporterWrapper(linkConfig(basedir, storeDir), clientBuilder);
+        exporter.run();
+
+        final Path binary = Paths.get(basedir + "/rest/file1" + BINARY_EXTENSION);
+        assertTrue(Files.isSymbolicLink(binary));
+        assertEquals(content.toAbsolutePath(), Files.readSymbolicLink(binary));
+        assertFalse(exporter.wroteFile(binary.toFile()));
+        assertTrue(exporter.wroteFile(new File(basedir + "/rest/file1/fcr%3Ametadata.jsonld")));
+        assertTrue(exporter.wroteFile(new File(basedir + "/rest/alt_description.jsonld")));
+    }
+
+    @Test
+    public void testExportBinaryNotInStoreIsDownloaded() throws Exception {
+        final String basedir = exportDirectory + "/link2";
+        final String storeDir = exportDirectory + "/store2";
+        Files.createDirectories(Paths.get(storeDir));
+        mockDescription(BINARY_SHA1, BINARY_CONTENT.length());
+
+        final ExporterWrapper exporter = new ExporterWrapper(linkConfig(basedir, storeDir), clientBuilder);
+        exporter.run();
+
+        final Path binary = Paths.get(basedir + "/rest/file1" + BINARY_EXTENSION);
+        assertFalse(Files.isSymbolicLink(binary));
+        assertTrue(exporter.wroteFile(binary.toFile()));
+        assertEquals(BINARY_CONTENT, new String(Files.readAllBytes(binary), UTF_8));
+    }
+
+    @Test
+    public void testExportBinaryWithOtherSizeInStoreIsDownloaded() throws Exception {
+        final String basedir = exportDirectory + "/link3";
+        final String storeDir = exportDirectory + "/store3";
+        storeContent(storeDir, BINARY_SHA1, "different content");
+        mockDescription(BINARY_SHA1, BINARY_CONTENT.length());
+
+        final ExporterWrapper exporter = new ExporterWrapper(linkConfig(basedir, storeDir), clientBuilder);
+        exporter.run();
+
+        final Path binary = Paths.get(basedir + "/rest/file1" + BINARY_EXTENSION);
+        assertFalse(Files.isSymbolicLink(binary));
+        assertTrue(exporter.wroteFile(binary.toFile()));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testBinaryLinkDirRejectsBagProfile() throws Exception {
+        final String storeDir = exportDirectory + "/store4";
+        Files.createDirectories(Paths.get(storeDir));
+        final Config args = linkConfig(exportDirectory + "/link4", storeDir);
+        args.setBagProfile("default");
+        new ExporterWrapper(args, clientBuilder);
+    }
+
     @Test
     public void testRecursive() throws Exception {
         final String basedir = exportDirectory + "/9";
@@ -489,6 +582,126 @@ public class ExporterTest {
         exporter.run();
         assertTrue(exporter.wroteFile(new File(basedir + "/rest/1.jsonld")));
         assertTrue(exporter.wroteFile(new File(basedir + "/rest/1/2.jsonld")));
+    }
+
+    @Test
+    public void testRepeatedExportContinuesBelowExportedResource() throws Exception {
+        // An earlier, interrupted run exported the container but not its child
+        final String basedir = exportDirectory + "/11";
+        final File container = new File(basedir + "/rest/1.jsonld");
+        container.getParentFile().mkdirs();
+        Files.write(container.toPath(), ("{\"@id\":\"" + resource + "\",\"" + CONTAINS.getURI() + "\":[{\"@id\":\""
+                + resource2 + "\"}]}").getBytes(UTF_8));
+        final Config args = new Config();
+        args.setMode("export");
+        args.setBaseDirectory(basedir);
+        args.setIncludeBinaries(true);
+        args.setPredicates(predicates);
+        args.setRdfLanguage("application/ld+json");
+        args.setResource(resource);
+
+        final ExporterWrapper exporter = new ExporterWrapper(args, clientBuilder);
+        when(headResponse.getLinkHeaders(isA(String.class))).thenReturn(containerLinks);
+        exporter.run();
+        assertFalse(exporter.wroteFile(container));
+        assertTrue(exporter.wroteFile(new File(basedir + "/rest/1/2.jsonld")));
+    }
+
+    @Test
+    public void testRepeatedExportReplacesUnreadableRdf() throws Exception {
+        final String basedir = exportDirectory + "/12";
+        final File container = new File(basedir + "/rest/1.jsonld");
+        container.getParentFile().mkdirs();
+        Files.write(container.toPath(), "{\"@id\":\"http://localhost:8080/re".getBytes(UTF_8));
+        final Config args = new Config();
+        args.setMode("export");
+        args.setBaseDirectory(basedir);
+        args.setIncludeBinaries(true);
+        args.setPredicates(predicates);
+        args.setRdfLanguage("application/ld+json");
+        args.setResource(resource);
+
+        final ExporterWrapper exporter = new ExporterWrapper(args, clientBuilder);
+        when(headResponse.getLinkHeaders(isA(String.class))).thenReturn(containerLinks);
+        exporter.run();
+        assertTrue(exporter.wroteFile(container));
+        assertTrue(exporter.wroteFile(new File(basedir + "/rest/1/2.jsonld")));
+        assertFalse(new File(basedir + "/rest/1.jsonld.part").exists());
+    }
+
+    @Test
+    public void testResourceFailingWithAnErrorIsListedAsRemaining() throws Exception {
+        final String basedir = exportDirectory + "/13";
+        final Config args = new Config();
+        args.setMode("export");
+        args.setBaseDirectory(basedir);
+        args.setIncludeBinaries(true);
+        args.setPredicates(predicates);
+        args.setRdfLanguage("application/ld+json");
+        args.setResource(resource);
+        when(client.head(resource2)).thenThrow(new OutOfMemoryError("test"));
+
+        final Logger remaining = (Logger) LoggerFactory.getLogger("org.fcrepo.importexport.remaining");
+        final ListAppender<ILoggingEvent> listed = new ListAppender<>();
+        listed.start();
+        remaining.addAppender(listed);
+        try {
+            final ExporterWrapper exporter = new ExporterWrapper(args, clientBuilder);
+            when(headResponse.getLinkHeaders(isA(String.class))).thenReturn(containerLinks);
+            exporter.run();
+            assertTrue(exporter.wroteFile(new File(basedir + "/rest/1.jsonld")));
+            assertFalse(exporter.wroteFile(new File(basedir + "/rest/1/2.jsonld")));
+        } finally {
+            remaining.detachAppender(listed);
+        }
+        assertEquals(1, listed.list.size());
+        assertEquals(resource2.toString(), listed.list.get(0).getFormattedMessage());
+    }
+
+    @Test
+    public void testChildrenAreExportedBeforeSiblings() throws Exception {
+        final String basedir = exportDirectory + "/14";
+        final URI parent = new URI("http://localhost:8080/rest/p");
+        final URI first = new URI("http://localhost:8080/rest/p/a");
+        final URI firstChild = new URI("http://localhost:8080/rest/p/a/c");
+        final URI second = new URI("http://localhost:8080/rest/p/b");
+        final URI secondChild = new URI("http://localhost:8080/rest/p/b/c");
+        mockResponse(parent, containerLinks, new ArrayList<>(), containerBody(parent, first, second));
+        mockResponse(first, containerLinks, new ArrayList<>(), containerBody(first, firstChild));
+        mockResponse(second, containerLinks, new ArrayList<>(), containerBody(second, secondChild));
+        mockResponse(firstChild, containerLinks, new ArrayList<>(), containerBody(firstChild));
+        mockResponse(secondChild, containerLinks, new ArrayList<>(), containerBody(secondChild));
+        final Config args = new Config();
+        args.setMode("export");
+        args.setBaseDirectory(basedir);
+        args.setIncludeBinaries(true);
+        args.setPredicates(predicates);
+        args.setRdfLanguage("application/ld+json");
+        args.setResource(parent);
+        args.setThreadCount(1);
+
+        final ExporterWrapper exporter = new ExporterWrapper(args, clientBuilder);
+        when(headResponse.getLinkHeaders(isA(String.class))).thenReturn(containerLinks);
+        exporter.run();
+
+        final List<String> order = exporter.writtenRdf(basedir + "/rest/p");
+        assertEquals(5, order.size());
+        assertEquals(".jsonld", order.get(0));
+        final String sibling = order.get(1).substring(0, 1);            // whichever child ran first
+        assertEquals(sibling + ".jsonld", order.get(1));
+        assertEquals(sibling + "/c.jsonld", order.get(2));
+    }
+
+    private static String containerBody(final URI uri, final URI... children) {
+        final StringBuilder body = new StringBuilder("{\"@id\":\"" + uri + "\"");
+        if (children.length > 0) {
+            body.append(",\"").append(CONTAINS.getURI()).append("\":[");
+            for (int i = 0; i < children.length; i++) {
+                body.append(i > 0 ? "," : "").append("{\"@id\":\"").append(children[i]).append("\"}");
+            }
+            body.append("]");
+        }
+        return body.append("}").toString();
     }
 
     @Test
@@ -538,5 +751,19 @@ class ExporterWrapper extends Exporter {
 
     boolean wroteFile(final File file) {
         return writtenFiles.contains(file);
+    }
+
+    /**
+     * @param prefix the path the files are under
+     * @return the RDF files written under it, in the order written, each without the prefix
+     */
+    List<String> writtenRdf(final String prefix) {
+        final List<String> names = new ArrayList<>();
+        for (final File file : writtenFiles) {
+            if (file.getPath().startsWith(prefix) && file.getName().endsWith(".jsonld")) {
+                names.add(file.getPath().substring(prefix.length()).replaceFirst("^/", ""));
+            }
+        }
+        return names;
     }
 }
